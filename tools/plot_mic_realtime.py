@@ -25,6 +25,7 @@ LINE_RE = re.compile(
     r"^MIC([12])\s*\|\s*RMS:\s*([-+]?\d*\.?\d+)\s*\|\s*"
     r"Peak:\s*([-+]?\d*\.?\d+)\s*\|\s*dBFS:\s*([-+]?\d*\.?\d+)"
 )
+RAW_RE = re.compile(r"^RAW([12])(?:,\s*[-+]?\d+)+$")
 
 
 @dataclass
@@ -89,12 +90,36 @@ def parse_line(line: str, t0: float) -> tuple[int, Sample] | None:
     return mic, sample
 
 
+def parse_raw_line(line: str, t0: float) -> tuple[int, float, list[int]] | None:
+    s = line.strip()
+    if not RAW_RE.match(s):
+        return None
+
+    parts = s.split(",")
+    if len(parts) < 2:
+        return None
+
+    mic = 1 if parts[0].startswith("RAW1") else 2
+    try:
+        values = [int(p.strip()) for p in parts[1:]]
+    except ValueError:
+        return None
+
+    return mic, (time.time() - t0), values
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Plot MIC1/MIC2 serial metrics in real time")
     parser.add_argument("--port", help="Serial port (e.g. /dev/cu.usbmodemXXXX)")
     parser.add_argument("--baud", type=int, default=115200, help="Serial baud rate")
     parser.add_argument("--window", type=float, default=15.0, help="Time window in seconds")
     parser.add_argument("--fps", type=int, default=20, help="Plot refresh rate")
+    parser.add_argument(
+        "--raw-samples-window",
+        type=int,
+        default=1200,
+        help="Number of raw amplitude points to keep in waveform plot",
+    )
     args = parser.parse_args()
 
     port = args.port or auto_detect_port()
@@ -112,9 +137,15 @@ def main() -> int:
     mic1 = Series(max_points)
     mic2 = Series(max_points)
 
+    raw_x1 = deque(maxlen=max(200, args.raw_samples_window))
+    raw_y1 = deque(maxlen=max(200, args.raw_samples_window))
+    raw_x2 = deque(maxlen=max(200, args.raw_samples_window))
+    raw_y2 = deque(maxlen=max(200, args.raw_samples_window))
+    raw_index = 0
+
     t0 = time.time()
 
-    fig, axes = plt.subplots(3, 1, figsize=(11, 8), sharex=True)
+    fig, axes = plt.subplots(4, 1, figsize=(12, 10), gridspec_kw={"height_ratios": [1, 1, 1, 1.2]})
     fig.suptitle(f"ESP32 Mic Metrics ({port} @ {args.baud})")
 
     labels = ["RMS", "Peak", "dBFS"]
@@ -122,7 +153,8 @@ def main() -> int:
     y_units = ["", "", " dB"]
 
     lines = []
-    for i, ax in enumerate(axes):
+    metric_axes = axes[:3]
+    for i, ax in enumerate(metric_axes):
         l1, = ax.plot([], [], label="MIC1", linewidth=1.6)
         l2, = ax.plot([], [], label="MIC2", linewidth=1.6)
         ax.set_ylabel(labels[i] + y_units[i])
@@ -130,11 +162,21 @@ def main() -> int:
         ax.legend(loc="upper right")
         lines.append((l1, l2))
 
-    axes[-1].set_xlabel("Time (s)")
+    metric_axes[-1].set_xlabel("Time (s)")
+
+    raw_ax = axes[3]
+    raw_l1, = raw_ax.plot([], [], label="MIC1 Raw", linewidth=1.0)
+    raw_l2, = raw_ax.plot([], [], label="MIC2 Raw", linewidth=1.0)
+    raw_ax.set_ylabel("Amplitude")
+    raw_ax.set_xlabel("Raw Sample Index")
+    raw_ax.grid(True, alpha=0.25)
+    raw_ax.legend(loc="upper right")
 
     print(f"Listening on {port} @ {args.baud}. Close the plot window to stop.")
 
     def update(_frame: int):
+        nonlocal raw_index
+
         for _ in range(300):
             raw = ser.readline()
             if not raw:
@@ -146,17 +188,30 @@ def main() -> int:
                 continue
 
             parsed = parse_line(line, t0)
-            if not parsed:
+            if parsed:
+                mic, sample = parsed
+                if mic == 1:
+                    mic1.append(sample)
+                elif mic == 2:
+                    mic2.append(sample)
                 continue
 
-            mic, sample = parsed
-            if mic == 1:
-                mic1.append(sample)
-            elif mic == 2:
-                mic2.append(sample)
+            parsed_raw = parse_raw_line(line, t0)
+            if not parsed_raw:
+                continue
+
+            mic, _ts, values = parsed_raw
+            for v in values:
+                if mic == 1:
+                    raw_x1.append(raw_index)
+                    raw_y1.append(v)
+                else:
+                    raw_x2.append(raw_index)
+                    raw_y2.append(v)
+                raw_index += 1
 
         if not mic1.t and not mic2.t:
-            return [l for pair in lines for l in pair]
+            return [l for pair in lines for l in pair] + [raw_l1, raw_l2]
 
         now = time.time() - t0
         xmin = max(0.0, now - args.window)
@@ -171,7 +226,7 @@ def main() -> int:
             l1.set_data(t1, y1)
             l2.set_data(t2, y2)
 
-            axes[idx].set_xlim(xmin, xmax)
+            metric_axes[idx].set_xlim(xmin, xmax)
 
             candidates = []
             if y1:
@@ -186,9 +241,31 @@ def main() -> int:
                     pad = 1.0 if ymax == 0 else abs(ymax) * 0.1
                 else:
                     pad = (ymax - ymin) * 0.15
-                axes[idx].set_ylim(ymin - pad, ymax + pad)
+                metric_axes[idx].set_ylim(ymin - pad, ymax + pad)
 
-        return [l for pair in lines for l in pair]
+        if raw_x1 or raw_x2:
+            raw_l1.set_data(list(raw_x1), list(raw_y1))
+            raw_l2.set_data(list(raw_x2), list(raw_y2))
+
+            x_candidates = []
+            y_candidates = []
+            if raw_x1:
+                x_candidates.extend(raw_x1)
+                y_candidates.extend(raw_y1)
+            if raw_x2:
+                x_candidates.extend(raw_x2)
+                y_candidates.extend(raw_y2)
+
+            raw_ax.set_xlim(min(x_candidates), max(x_candidates) + 1)
+            ymin = min(y_candidates)
+            ymax = max(y_candidates)
+            if ymin == ymax:
+                pad = 1.0 if ymax == 0 else abs(ymax) * 0.1
+            else:
+                pad = (ymax - ymin) * 0.15
+            raw_ax.set_ylim(ymin - pad, ymax + pad)
+
+        return [l for pair in lines for l in pair] + [raw_l1, raw_l2]
 
     _ani = FuncAnimation(fig, update, interval=int(1000 / max(1, args.fps)), blit=False)
 
